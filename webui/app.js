@@ -141,13 +141,25 @@ function decodePublicKeyDer(input) {
   return bytes;
 }
 
-function detectIdentitySPKIAlgorithm(derBytes) {
-  const hexHead = bytesToHex(derBytes.subarray(0, Math.min(derBytes.length, 32)));
-  if (hexHead.includes("0609608648016503040311")) return "ML-DSA-44";
-  if (hexHead.includes("0609608648016503040312")) return "ML-DSA-65";
-  if (hexHead.includes("0609608648016503040313")) return "ML-DSA-87";
-  if (hexHead.includes("06032b6570")) return "Ed25519";
-  throw new Error("Unsupported SPKI public key algorithm for identity v0.0.1 (expected ML-DSA-44/65/87 or Ed25519)");
+// The c2sp.org/idleaf-tlog receipt type for ML-DSA-44, the size of a raw
+// ML-DSA-44 public key, and the fixed header that precedes the raw key in its
+// SPKI DER encoding.
+const RECEIPT_TYPE_MLDSA44 = 0x06;
+const MLDSA44_PUBLIC_KEY_SIZE = 1312;
+const MLDSA44_SPKI_HEADER = "30820532300b06096086480165030403110382052100";
+
+// Returns the raw ML-DSA-44 public key held in bytes, which is either the
+// key's SPKI DER encoding or the raw key itself.
+function mldsa44RawPublicKey(bytes) {
+  if (bytes.length === MLDSA44_PUBLIC_KEY_SIZE) return bytes;
+  const headerSize = MLDSA44_SPKI_HEADER.length / 2;
+  if (
+    bytes.length === headerSize + MLDSA44_PUBLIC_KEY_SIZE &&
+    bytesToHex(bytes.subarray(0, headerSize)) === MLDSA44_SPKI_HEADER
+  ) {
+    return bytes.subarray(headerSize);
+  }
+  throw new Error("Unsupported public key for identity v0.0.1 (expected an ML-DSA-44 public key)");
 }
 
 function parseLVP(data) {
@@ -288,12 +300,12 @@ async function buildQuery() {
     } else {
       const der = decodePublicKeyDer(raw);
       if (idShard) {
-        const alg = detectIdentitySPKIAlgorithm(der);
-        const algBytes = new TextEncoder().encode(alg);
-        const combined = new Uint8Array(algBytes.length + der.length);
-        combined.set(algBytes, 0);
-        combined.set(der, algBytes.length);
-        key = await sha256Hex(combined);
+        // The index key is the leaf owner digest: SHA-256(receipt type || raw public key).
+        const rawKey = mldsa44RawPublicKey(der);
+        const leafOwner = new Uint8Array(1 + rawKey.length);
+        leafOwner[0] = RECEIPT_TYPE_MLDSA44;
+        leafOwner.set(rawKey, 1);
+        key = await sha256Hex(leafOwner);
       } else {
         key = await sha256Hex(der);
       }
@@ -951,6 +963,8 @@ function showRekorCheckFailure(rekor) {
 
 // ---------- Leaf Inspection ----------
 
+const NULL_RECEIPT_HEX = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"; // SHA-256("")
+
 async function getKnownClaimHashMap() {
   if (knownClaimHashMap) return knownClaimHashMap;
   const m = {};
@@ -963,17 +977,17 @@ async function getKnownClaimHashMap() {
 
 async function decodeLeaf(leafBytes) {
   if (leafBytes.length >= 97 && leafBytes[0] === 0x01 && (leafBytes.length - 97) % 64 === 0) {
-    const rot = bytesToHex(leafBytes.subarray(1, 33));
+    const owner = bytesToHex(leafBytes.subarray(1, 33));
     const msg = bytesToHex(leafBytes.subarray(33, 65));
-    const receiptBytes = leafBytes.subarray(leafBytes.length - 32);
-    const isZero = receiptBytes.every((b) => b === 0);
-    const receipt = isZero ? "0x00 * 32 (no receipt)" : bytesToHex(receiptBytes);
+    // An entry without a receipt, such as an OIDC entry, carries SHA-256("").
+    const receiptHex = bytesToHex(leafBytes.subarray(leafBytes.length - 32));
+    const receipt = receiptHex === NULL_RECEIPT_HEX ? 'SHA-256("") (no receipt)' : receiptHex;
     const claimMap = await getKnownClaimHashMap();
 
     const kvCount = (leafBytes.length - 97) / 64;
     const lines = [
-      `c2sp.org/identity-transparency (version 0x01, ${leafBytes.length} bytes)`,
-      `root_of_trust: ${rot}`,
+      `c2sp.org/idleaf-tlog (version 0x01, ${leafBytes.length} bytes)`,
+      `leaf_owner:    ${owner}`,
       `message:       ${msg}`,
       `kv_pairs (${kvCount}):`,
     ];
@@ -1235,7 +1249,7 @@ function applyShardConfig() {
     $("ext-hint").textContent =
       "Claims are indexed by claim name (e.g. source-repository-uri) using double SHA-256 digests.";
     $("key-hint").textContent =
-      "PEM public keys (ML-DSA-44/65/87 or Ed25519) are hashed in your browser as SHA-256(\"<algorithm>\" || SPKI DER).";
+      "ML-DSA-44 public keys (PEM, or base64 of the SPKI DER or the raw key) are hashed in your browser as SHA-256(0x06 || raw public key).";
   } else {
     $("cert-hint").textContent =
       "Values are matched with exact case (no normalization). Leave OIDC issuer blank to match across all issuers, or enable Prefix match to scan a URI prefix.";
